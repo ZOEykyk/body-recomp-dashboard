@@ -6,13 +6,62 @@ from typing import Any
 import unicodedata
 
 
-NUTRITION_LABEL_PARSER_VERSION = "1.0"
+NUTRITION_LABEL_PARSER_VERSION = "1.4"
 NUMBER_TOKEN = r"[-+]?[0-9OoIl|.,]+"
+# Tesseract reads a trailing `g` as `9` or `8`. Values below 0.1 (`0.05`) are kept:
+# they are plausible two-decimal label values, not one-decimal values plus a unit.
+GLUED_GRAM_UNIT = re.compile(r"(?!0\.0)\d+\.\d[89]")
+LABEL_GAP = r"[\s:：=＝・･·.．,_＿\-‐‑–—/／|｜]*"
+
+
+def _flexible_label(value: str) -> str:
+    """Allow light OCR spacing/punctuation damage without fuzzy identity guesses."""
+    body = LABEL_GAP.join(re.escape(character) for character in value)
+    if value.isascii():
+        return rf"(?<![A-Za-z]){body}(?![A-Za-z])"
+    return body
+
+
+def _label_aliases(*values: str) -> str:
+    return "(?:" + "|".join(_flexible_label(value) for value in values) + ")"
+
+
+ENERGY_LABEL_PATTERN = _label_aliases("エネルギー", "熱量", "カロリー", "energy", "calorie", "calories")
+# Single-letter P/F/C shorthands are matched case-sensitively: lowercase `p`/`f`/`c`
+# fragments are common in noisy OCR of package art and must not become evidence.
+# The trailing damaged forms (`ぱく質`, `水化物`, ...) are Tesseract misreads of the
+# leading kana/kanji observed on real-label-like photos; they stay review-required.
+FIELD_LABELS = {
+    "protein_g": rf"(?:{_label_aliases('たんぱく質', 'タンパク質', '蛋白質', 'protein', 'ぱく質', 'ばく質', 'パク質', 'バク質')}|(?<![A-Za-z])(?-i:P)(?![A-Za-z]))",
+    "fat_g": rf"(?:{_label_aliases('脂質', '脂肪', 'fat')}|(?<![A-Za-z])(?-i:F)(?![A-Za-z]))",
+    "carbs_g": rf"(?:{_label_aliases('炭水化物', 'carbohydrate', 'carbohydrates', 'carb', 'carbs', '水化物', '炭水化')}|(?<![A-Za-z])(?-i:C)(?![A-Za-z]))",
+    "sugar_candidate_g": _label_aliases("糖質"),
+}
+ALL_FIELD_LABELS = "(?:" + "|".join(FIELD_LABELS.values()) + ")"
+
+
+def _gram_field_pattern(label_pattern: str) -> str:
+    """Match common OCR table layouts while keeping the gram basis explicit."""
+    separator = r"[\s:：=＝・･·.．…,_＿\-‐‑–—/／|｜]{0,16}"
+    # Labels such as `脂質（推定値）` put a short note between label and value.
+    note = r"(?:[（(][^）)\n0-9]{1,8}[）)][\s:：]{0,4})?"
+    header_unit = r"(?:[（(]\s*(?P<header_unit>[gq9])\s*[）)])?"
+    # Tesseract occasionally drops the unit or recognizes `g` as `q`/`9`.
+    # A missing unit is accepted only at a line/field boundary and is always
+    # surfaced as reviewable evidence below.
+    trailing_unit_or_boundary = (
+        rf"(?:(?P<trailing_unit>[gq9])(?![A-Za-z])|"
+        rf"(?=\s*(?:$|\n|[;；/／|]|{ALL_FIELD_LABELS})))"
+    )
+    return (
+        rf"(?P<label>{label_pattern})\s*{header_unit}{separator}{note}"
+        rf"(?P<value>{NUMBER_TOKEN})(?:\s*[~〜]\s*(?P<range_high>{NUMBER_TOKEN}))?\s*{trailing_unit_or_boundary}"
+    )
+
+
 FIELD_PATTERNS = {
-    "protein_g": rf"(?:たんぱく質|タンパク質|蛋白質|protein|(?<![A-Za-z])P)\s*[:：]?\s*({NUMBER_TOKEN})\s*g",
-    "fat_g": rf"(?:脂質|fat|(?<![A-Za-z])F)\s*[:：]?\s*({NUMBER_TOKEN})\s*g",
-    "carbs_g": rf"(?:炭水化物|carbohydrates?|carbs?|(?<![A-Za-z])C)\s*[:：]?\s*({NUMBER_TOKEN})\s*g",
-    "sugar_candidate_g": rf"(?:糖質)\s*[:：]?\s*({NUMBER_TOKEN})\s*g",
+    field: _gram_field_pattern(label)
+    for field, label in FIELD_LABELS.items()
 }
 
 
@@ -67,17 +116,140 @@ def _parse_number(raw_value: str, field: str) -> tuple[float | None, list[dict[s
     return number, warnings
 
 
+THRESHOLD_SUFFIX = re.compile(r"[ \t\u3000]*(?:未満|以下|以上)")
+
+
+def _is_threshold_claim(text: str, end: int) -> bool:
+    """`脂質0.5g未満` explains a claim threshold; it is not the label's value."""
+    return bool(THRESHOLD_SUFFIX.match(text, end))
+
+
+# Nutrition row names used only to align Live Text's column-wise output. Unknown
+# names stop the alignment so values never shift onto the wrong row.
+COLUMN_ROW_LABELS = (
+    ("energy", ENERGY_LABEL_PATTERN),
+    ("protein", _label_aliases("たんぱく質", "タンパク質", "蛋白質")),
+    ("fat", _label_aliases("脂質")),
+    ("carbs", _label_aliases("炭水化物")),
+    ("sugar", rf"[-‐ー−・]?\s*{_label_aliases('糖質', '糖類')}"),
+    ("fiber", rf"[-‐ー−・]?\s*{_label_aliases('食物繊維')}"),
+    ("salt", _label_aliases("食塩相当量")),
+    ("sodium", _label_aliases("ナトリウム")),
+)
+COLUMN_VALUE_LINE = re.compile(
+    rf"(?P<value>{NUMBER_TOKEN}(?:\s*[~〜]\s*{NUMBER_TOKEN})?)\s*(?P<unit>kcal|kca|kJ|mg|g)",
+    flags=re.IGNORECASE,
+)
+STRAY_DIGIT_LINE = re.compile(r"\d{1,2}")
+
+
+def _column_row_kind(line: str) -> str | None:
+    for kind, pattern in COLUMN_ROW_LABELS:
+        if re.fullmatch(pattern, line, flags=re.IGNORECASE):
+            return kind
+    return None
+
+
+def _pair_column_layout(text: str) -> tuple[list[str], list[dict[str, Any]]]:
+    """Pair a run of row names with a later run of values (Live Text column order).
+
+    Live Text copies a two-column nutrition table as all row names followed by all
+    values. Pairing is attempted only for a run of at least three known row names,
+    stops at the first unknown name, and every value must carry a unit matching its
+    row. The paired rows are review-required evidence, never silently trusted.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for start, line in enumerate(lines):
+        if _column_row_kind(line) != "energy":
+            continue
+        kinds: list[tuple[str, str]] = []
+        index = start
+        while index < len(lines):
+            kind = _column_row_kind(lines[index])
+            if kind is None and index + 1 < len(lines):
+                # A row name split over two lines (`脂` / `質`).
+                joined = lines[index] + lines[index + 1]
+                kind = _column_row_kind(joined)
+                if kind is not None:
+                    kinds.append((kind, joined))
+                    index += 2
+                    continue
+            if kind is None:
+                break
+            kinds.append((kind, lines[index]))
+            index += 1
+        if len(kinds) < 3:
+            continue
+        for value_start in range(index, len(lines)):
+            first = COLUMN_VALUE_LINE.fullmatch(lines[value_start])
+            if not first or first.group("unit").lower() not in {"kcal", "kca", "kj"}:
+                continue
+            def collect(skip_stray_digits: bool) -> tuple[list[re.Match[str]], int]:
+                collected: list[re.Match[str]] = []
+                skipped = 0
+                for cursor in range(value_start, len(lines)):
+                    value_match = COLUMN_VALUE_LINE.fullmatch(lines[cursor])
+                    if value_match:
+                        collected.append(value_match)
+                    elif skip_stray_digits and STRAY_DIGIT_LINE.fullmatch(lines[cursor]):
+                        skipped += 1
+                    else:
+                        break
+                return collected, skipped
+
+            # A bare digit inside the value run is usually stray side text (`240ml`
+            # printed vertically), but it may also be a value whose unit was lost.
+            # Skip it only when the run still holds a value for every row name;
+            # otherwise stop there so later values never shift onto earlier rows.
+            values, skipped = collect(skip_stray_digits=True)
+            if skipped and len(values) < len(kinds):
+                values, _ = collect(skip_stray_digits=False)
+            values = values[: len(kinds)]
+            paired: list[str] = []
+            for (kind, label), value_match in zip(kinds, values):
+                unit = value_match.group("unit").lower()
+                expected = {"kcal", "kca", "kj"} if kind == "energy" else ({"mg"} if kind == "sodium" else {"g"})
+                if unit not in expected:
+                    break
+                paired.append(f"{label} {value_match.group(0)}")
+            if len(paired) >= 2:
+                return paired, [
+                    _warning(
+                        "column_layout_paired",
+                        "Row names and values listed in separate columns were paired by order and require confirmation.",
+                    )
+                ]
+            break
+    return [], []
+
+
 def _basis_evidence(text: str) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    # `1本(240ml)あたり` / `1箱（63g）当たり`: a size note may sit between the counter
+    # and あたり, and Live Text sometimes drops the closing parenthesis.
+    size_note = r"\s*(?:[（(][^（()）\n]{0,12}[）)]?)?\s*"
+    per = r"(?:あたり|当たり|当り)"
     patterns = (
-        ("per_100g", r"100\s*g\s*(?:あたり|当たり)"),
-        ("per_100ml", r"100\s*ml\s*(?:あたり|当たり)"),
-        ("per_package", r"(?:1|一)\s*(?:包装|袋|パック|容器)\s*(?:あたり|当たり)"),
-        ("per_serving", r"(?:1|一)\s*食(?:分)?\s*(?:あたり|当たり)"),
-        ("per_item", r"(?:1|一)\s*個\s*(?:あたり|当たり)"),
+        ("per_100g", rf"(?<![\d.])100\s*g\s*{per}"),
+        ("per_100ml", rf"(?<![\d.])100\s*ml\s*{per}"),
+        ("per_package", rf"(?<!\d)(?:1|一)\s*(?:包装|袋|パック|容器|本|箱|缶|瓶|ボトル){size_note}{per}"),
+        ("per_serving", rf"(?<!\d)(?:1|一)\s*(?:食(?:分)?|杯|人前|回分){size_note}{per}"),
+        ("per_item", rf"(?<!\d)(?:1|一)\s*(?:個|枚|粒|切れ){size_note}{per}"),
     )
     evidence: list[dict[str, Any]] = []
+    counter_spans: list[tuple[int, int]] = []
     for basis, pattern in patterns:
+        if basis in {"per_100g", "per_100ml"}:
+            continue
         for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+            counter_spans.append(match.span())
+            evidence.append(_evidence(match, match.group(0), basis, None))
+    for basis, pattern in patterns:
+        if basis not in {"per_100g", "per_100ml"}:
+            continue
+        for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+            # `1袋(100g)当たり`: the 100g is the counter's size note, not a basis.
+            if any(start <= match.start() and match.end() <= end for start, end in counter_spans):
+                continue
             evidence.append(_evidence(match, match.group(0), basis, None))
     unique = sorted({candidate["value"] for candidate in evidence})
     if len(unique) == 1:
@@ -118,6 +290,10 @@ def parse_nutrition_label_text(text: str) -> dict[str, Any]:
     """Parse OCR-like label text without mutating input or asserting source trust."""
     normalized = unicodedata.normalize("NFKC", str(text or ""))
     warnings: list[dict[str, Any]] = []
+    paired_rows, pairing_warnings = _pair_column_layout(normalized)
+    if paired_rows:
+        normalized = normalized + "\n" + "\n".join(paired_rows)
+        warnings.extend(pairing_warnings)
     field_evidence: dict[str, list[dict[str, Any]]] = {}
     nutrition = {
         "basis": "unknown",
@@ -137,15 +313,30 @@ def parse_nutrition_label_text(text: str) -> dict[str, Any]:
     warnings.extend(basis_warnings)
 
     energy_pattern = (
-        rf"(?:(?:熱量|エネルギー|カロリー)\s*[:：]?\s*)?"
-        rf"({NUMBER_TOKEN})\s*(kcal|kJ)"
+        rf"(?P<label>{ENERGY_LABEL_PATTERN}\s*[:：=＝]?\s*)?"
+        rf"(?P<value>{NUMBER_TOKEN})\s*(?P<unit>kcal|kJ|kca(?![A-Za-z]))"
     )
     energy_entries: list[dict[str, Any]] = []
     kcal_values: list[float] = []
     kj_values: list[float] = []
     for match in re.finditer(energy_pattern, normalized, flags=re.IGNORECASE):
-        raw_value = match.group(1)
-        unit = match.group(2).lower()
+        if _is_threshold_claim(normalized, match.end()):
+            continue
+        raw_value = match.group("value")
+        unit = match.group("unit").lower()
+        if unit == "kca":
+            # Live Text/OCR sometimes drops the final `l`; accept it only next to an
+            # explicit energy label so stray `kca` fragments never become calories.
+            if not match.group("label"):
+                continue
+            unit = "kcal"
+            warnings.append(
+                _warning(
+                    "ocr_energy_unit_truncated",
+                    "A truncated kcal unit was accepted next to the energy label and requires confirmation.",
+                    "calories_kcal",
+                )
+            )
         value, number_warnings = _parse_number(raw_value, "calories_kcal")
         warnings.extend(number_warnings)
         energy_entries.append(_evidence(match, raw_value, value, unit))
@@ -195,20 +386,88 @@ def parse_nutrition_label_text(text: str) -> dict[str, Any]:
     for field, pattern in FIELD_PATTERNS.items():
         entries: list[dict[str, Any]] = []
         for match in re.finditer(pattern, normalized, flags=re.IGNORECASE):
-            raw_value = match.group(1)
+            if _is_threshold_claim(normalized, match.end()):
+                continue
+            raw_value = match.group("value")
             target_field = "carbs_g" if field == "sugar_candidate_g" else field
-            value, number_warnings = _parse_number(raw_value, target_field)
+            detected_unit = match.group("trailing_unit") or match.group("header_unit")
+            number_text = raw_value
+            if match.group("range_high"):
+                # `脂質 0〜1g` is a legal range notation. Use the upper bound so intake is
+                # not under-counted, and require the user to confirm it.
+                raw_value = f"{raw_value}~{match.group('range_high')}"
+                number_text = match.group("range_high")
+                warnings.append(
+                    _warning(
+                        "range_value_upper_bound",
+                        f"The range {raw_value!r} was read as its upper bound and requires confirmation.",
+                        target_field,
+                    )
+                )
+            if detected_unit is None and GLUED_GRAM_UNIT.fullmatch(unicodedata.normalize("NFKC", raw_value)):
+                # `4.5g` is often read as `4.59`/`4.58`: the gram unit became a 9/8 digit
+                # glued to a one-decimal value. Labels print P/F/C with at most one
+                # decimal, so drop the glued digit and require review.
+                number_text = unicodedata.normalize("NFKC", raw_value)[:-1]
+                detected_unit = "glued"
+                warnings.append(
+                    _warning(
+                        "ocr_glued_unit_digit",
+                        f"A digit glued after {number_text!r} was treated as an OCR-damaged gram unit and requires confirmation.",
+                        target_field,
+                    )
+                )
+            value, number_warnings = _parse_number(number_text, target_field)
             warnings.extend(number_warnings)
             entries.append(_evidence(match, raw_value, value, "g"))
+            if detected_unit in {"q", "9"}:
+                warnings.append(
+                    _warning(
+                        "ocr_unit_substitution",
+                        f"OCR unit {detected_unit!r} was treated as grams and requires confirmation.",
+                        target_field,
+                    )
+                )
+            elif detected_unit is None:
+                warnings.append(
+                    _warning(
+                        "unit_missing_candidate",
+                        "A labeled nutrition value without a recognized gram unit requires confirmation.",
+                        target_field,
+                    )
+                )
         if not entries:
             continue
         field_evidence[field] = entries
-        if field == "sugar_candidate_g":
-            warnings.append(_warning("sugar_not_carbs", "糖質 alone was not mapped to carbohydrates.", "carbs_g"))
-            continue
-        selected, selection_warnings = _select_unique_field(field, entries)
-        nutrition[field] = selected
+        selection_field = "sugar_g" if field == "sugar_candidate_g" else field
+        selected, selection_warnings = _select_unique_field(selection_field, entries)
+        nutrition[selection_field] = selected
         warnings.extend(selection_warnings)
+
+    sugar_value = nutrition.get("sugar_g")
+    primary_carbs_evidence = field_evidence.get("carbs_g") or []
+    if sugar_value is not None and not primary_carbs_evidence:
+        nutrition["carbs_g"] = sugar_value
+        fallback_evidence = deepcopy(field_evidence.get("sugar_candidate_g") or [])
+        for candidate in fallback_evidence:
+            candidate["status"] = "derived"
+            candidate["source_field"] = "sugar_g"
+        field_evidence["carbs_g"] = fallback_evidence
+        warnings.append(
+            _warning(
+                "sugar_used_as_carbs_fallback",
+                "糖質 was used only as a review-required carbohydrate fallback because 炭水化物 was absent.",
+                "carbs_g",
+            )
+        )
+    elif sugar_value is not None and nutrition.get("carbs_g") is not None:
+        warnings.append(
+            _warning(
+                "carbs_preferred_over_sugar",
+                "The explicit carbohydrate value was preferred over the separately listed sugar value.",
+                "carbs_g",
+            )
+        )
 
     size_pattern = rf"内容量\s*[:：]?\s*({NUMBER_TOKEN})\s*(g|ml)"
     size_entries: list[dict[str, Any]] = []
@@ -257,4 +516,11 @@ def parse_nutrition_label_text(text: str) -> dict[str, Any]:
     }
 
 
-__all__ = ["NUTRITION_LABEL_PARSER_VERSION", "parse_nutrition_label_text"]
+__all__ = [
+    "ENERGY_LABEL_PATTERN",
+    "FIELD_LABELS",
+    "FIELD_PATTERNS",
+    "NUTRITION_LABEL_PARSER_VERSION",
+    "NUMBER_TOKEN",
+    "parse_nutrition_label_text",
+]
