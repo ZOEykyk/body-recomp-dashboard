@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 import streamlit as st
 
+from capture_warning_messages import format_capture_warnings
 from food_master_repository import FoodMasterRepository, FoodMasterRepositoryError
 from food_knowledge_diagnostics import (
     confirmed_save_diagnostics,
@@ -117,7 +118,8 @@ def render_food_candidate_editor(
     )
     warnings = capture_metadata.get("warnings") if isinstance(capture_metadata, dict) else []
     if warnings:
-        st.warning("抽出結果を確認してください: " + " / ".join(str(item.get("message") or item.get("code")) for item in warnings[:3]))
+        messages = format_capture_warnings(warnings)
+        st.warning("抽出結果を確認してください:\n" + "\n".join(f"- {message}" for message in messages))
 
     name = st.text_input("食品名", value=str(candidate.get("display_name") or ""), key=f"{key_prefix}-name")
     meal_type_value = str(candidate.get("meal_type") or "snacks")
