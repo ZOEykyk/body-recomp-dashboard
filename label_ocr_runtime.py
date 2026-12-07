@@ -501,8 +501,85 @@ def capture_label_image(
     }
 
 
+MAX_PASTED_LABEL_TEXT_CHARS = 8000
+
+
+class PastedLabelTextProvider(CaptureProvider):
+    """Parse label text the user copied with on-device OCR (iPhone Live Text).
+
+    The image never leaves the device; only the pasted text is parsed in memory and,
+    like Tesseract raw text, it stays in the Streamlit session.
+    """
+
+    capture_channel = "label_ocr"
+    provider_name = "device_live_text"
+    provider_version = "1.0"
+
+    def __init__(self) -> None:
+        self.last_metrics: dict[str, Any] = {}
+
+    def capture(self, request: CaptureRequest) -> CaptureObservation:
+        raw_text = request.payload if isinstance(request.payload, str) else ""
+        raw_text = raw_text.strip()
+        if not raw_text:
+            raise LabelOcrError("貼り付けられたテキストが空です。")
+        if len(raw_text) > MAX_PASTED_LABEL_TEXT_CHARS:
+            raise LabelOcrError("貼り付けられたテキストが長すぎます。栄養成分表示の部分だけをコピーしてください。")
+        parser_text, adapter_warnings = normalize_ocr_text_for_parser(raw_text)
+        parsed = parse_nutrition_label_text(parser_text)
+        warnings = [*adapter_warnings, *deepcopy(parsed["warnings"])]
+        if _known_nutrition_count(parsed) == 0:
+            warnings.append(
+                {
+                    "code": "nutrition_not_detected",
+                    "message": "Nutrition values were not detected; continue with manual input.",
+                    "field": None,
+                }
+            )
+        observation = build_capture_observation(
+            capture_channel=self.capture_channel,
+            provider=self.provider_name,
+            provider_version=self.provider_version,
+            raw_text=raw_text,
+            suggested_name=request.hints.get("suggested_name"),
+            field_evidence=deepcopy(parsed["field_evidence"]),
+            warnings=warnings,
+            extraction_confidence=None,
+        )
+        self.last_metrics = {
+            "cache_hit": False,
+            "candidate_fields": _known_nutrition_count(parsed),
+            "pipeline_diagnostics": build_ocr_pipeline_diagnostics(
+                parser_text, parsed, token_count=None, average_confidence=None, median_confidence=None
+            ),
+            "text_length": len(raw_text),
+            "engine": self.provider_name,
+        }
+        return observation
+
+
+def capture_label_text(text: str, *, suggested_name: str | None = None) -> dict[str, Any]:
+    runtime = PastedLabelTextProvider()
+    started = time.perf_counter()
+    observation = runtime.capture(
+        CaptureRequest(payload=str(text or ""), hints={"suggested_name": suggested_name})
+    )
+    candidate = food_candidate_from_observation(observation)
+    return {
+        "observation": observation,
+        "candidate": candidate,
+        "metrics": {
+            **deepcopy(runtime.last_metrics),
+            "total_ms": round((time.perf_counter() - started) * 1000, 3),
+        },
+    }
+
+
 __all__ = [
     "DEFAULT_OCR_LANGUAGE",
+    "MAX_PASTED_LABEL_TEXT_CHARS",
+    "PastedLabelTextProvider",
+    "capture_label_text",
     "LABEL_OCR_PROVIDER_VERSION",
     "LabelOcrError",
     "LabelOcrProvider",

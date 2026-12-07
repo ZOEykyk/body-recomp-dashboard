@@ -13,7 +13,14 @@ from food_knowledge_diagnostics import (
     food_knowledge_user_key,
 )
 from image_preprocessing import ImagePreprocessingError, MAX_IMAGE_BYTES, inspect_label_image_metadata
-from label_ocr_runtime import LabelOcrError, capture_label_image, image_sha256
+from label_ocr_runtime import (
+    MAX_PASTED_LABEL_TEXT_CHARS,
+    LabelOcrError,
+    PastedLabelTextProvider,
+    capture_label_image,
+    capture_label_text,
+    image_sha256,
+)
 from ocr_runtime_diagnostics import ocr_runtime_metadata_diagnostics
 from personal_food_master import confirm_capture_food
 from smart_food_capture import (
@@ -44,6 +51,10 @@ SOURCE_MODE_OPTIONS = {
     "概算値として入力": "estimated",
 }
 UNIT_OPTIONS = ["", "個", "本", "袋", "パック", "缶", "杯", "食", "人前", "g", "ml"]
+PASTED_TEXT_PROVIDER = PastedLabelTextProvider.provider_name
+LABEL_INPUT_PASTE = "iPhoneでコピーした文字を貼り付け（推奨・高精度）"
+LABEL_INPUT_HIGH_QUALITY = "高画質で撮影・写真から選択"
+LABEL_INPUT_QUICK = "クイック撮影（1080p）"
 BASIS_OPTIONS = ["per_item", "per_package", "per_serving", "per_100g", "per_100ml", "total", "unknown"]
 
 
@@ -459,13 +470,25 @@ def _render_label_capture(
     on_food_knowledge_changed: Callable[[], None] | None,
 ) -> None:
     with st.expander("栄養ラベル画像から追加", expanded=False):
-        st.caption("JPG/JPEG/PNG・最大10MB。画像とOCR原文は保存されません。結果を確認・修正してください。")
+        st.caption("画像・貼り付けた文字・OCR原文は保存されません。結果を確認・修正してください。")
         input_method = st.radio(
-            "画像の入力方法",
-            ("高画質で撮影・写真から選択（推奨）", "クイック撮影（1080p）"),
+            "入力方法",
+            (LABEL_INPUT_PASTE, LABEL_INPUT_HIGH_QUALITY, LABEL_INPUT_QUICK),
             key="label-ocr-input-method",
         )
-        if input_method == "高画質で撮影・写真から選択（推奨）":
+        if input_method == LABEL_INPUT_PASTE:
+            _render_label_text_paste(suggested_name_key="label-ocr-name")
+            _render_label_candidate(
+                items,
+                repository,
+                user_id,
+                None,
+                paste_mode=True,
+                on_food_knowledge_changed=on_food_knowledge_changed,
+            )
+            return
+        if input_method == LABEL_INPUT_HIGH_QUALITY:
+            st.caption("JPG/JPEG/PNG・最大10MB。")
             st.info("スマートフォンでは「ファイルを選択」からカメラ撮影または写真を選べます。栄養成分表示の枠が画面いっぱいになるよう近づいて撮影するか、写真アプリで枠だけにトリミングしてから選ぶと読み取り精度が上がります。")
             selected_image = st.file_uploader(
                 "高画質の栄養ラベル画像",
@@ -555,66 +578,145 @@ def _render_label_capture(
                 st.session_state.pop(LABEL_OCR_DEBUG_SESSION_KEY, None)
                 st.session_state.pop(LABEL_OCR_SHOW_RAW_KEY, None)
 
-        candidate = deepcopy(st.session_state.get(LABEL_OCR_CANDIDATE_KEY))
-        if isinstance(candidate, dict):
-            metadata = candidate.get("capture_metadata")
-            candidate_hash = metadata.get("image_sha256") if isinstance(metadata, dict) else None
-            if candidate_hash and candidate_hash != current_hash:
-                candidate = None
-                st.session_state.pop(LABEL_OCR_DEBUG_SESSION_KEY, None)
-                st.session_state.pop(LABEL_OCR_SHOW_RAW_KEY, None)
-        if not isinstance(candidate, dict):
-            return
+        _render_label_candidate(items, repository, user_id, current_hash, on_food_knowledge_changed=on_food_knowledge_changed)
 
-        metrics = deepcopy(st.session_state.get(LABEL_OCR_METRICS_KEY) or {})
-        if metrics.get("status") == "completed":
-            detected = int(metrics.get("candidate_fields") or 0)
-            cache_label = "cache hit" if metrics.get("cache_hit") else "OCR実行"
-            if detected == 0:
-                st.warning("栄養値を読み取れなかったので、手入力で続けてください。")
-            elif detected < 4:
-                st.warning(f"OCR結果は主要栄養項目 {detected}/4です。不足項目を確認・修正してください。")
-            else:
-                st.success(f"OCR完了: 主要栄養項目 4/4・{cache_label}")
-            st.caption(
-                f"前処理 {float(metrics.get('preprocessing_ms') or 0):,.0f}ms / "
-                f"OCR {float(metrics.get('ocr_ms') or 0):,.0f}ms / "
-                f"候補生成 {float(metrics.get('candidate_ms') or 0):,.1f}ms"
-            )
-            _render_ocr_image_diagnostics(metrics)
-            _render_ocr_pipeline_debug(
-                metrics,
-                deepcopy(st.session_state.get(LABEL_OCR_DEBUG_SESSION_KEY) or {}),
-                current_hash,
-            )
-        st.markdown(_source_badge(candidate), unsafe_allow_html=True)
-        editor_values = render_food_candidate_editor(
-            candidate,
-            key_prefix=f"label-{candidate['candidate_id']}",
-            include_remember=True,
+
+def _render_label_text_paste(*, suggested_name_key: str) -> None:
+    st.info(
+        "iPhoneの写真アプリで栄養成分表示の写真を開き、右下の「テキスト認識表示」ボタン（四角の中に線のアイコン）を"
+        "タップ→「すべてをコピー」。ここに貼り付けて「貼り付けた文字を読み取る」を押してください。"
+        "文字認識はiPhone内で行われ、画像は送信されません。"
+    )
+    pasted_text = st.text_area(
+        "コピーした栄養成分表示の文字",
+        key="label-ocr-pasted-text",
+        height=160,
+        max_chars=MAX_PASTED_LABEL_TEXT_CHARS,
+        placeholder="例：\n栄養成分表示（100ml当たり）\nエネルギー 43kcal\nたんぱく質 0.8g\n脂質 0〜1g\n炭水化物 8.9g",
+    )
+    suggested_name = st.text_input(
+        "食品名（任意）",
+        placeholder="例：商品名や味",
+        key=suggested_name_key,
+    )
+    action_parse, action_manual = st.columns(2)
+    if action_parse.button(
+        "貼り付けた文字を読み取る",
+        type="primary",
+        key="label-text-parse",
+        width="stretch",
+        disabled=not str(pasted_text or "").strip(),
+    ):
+        try:
+            result = capture_label_text(pasted_text, suggested_name=suggested_name)
+        except LabelOcrError as exc:
+            st.session_state[LABEL_OCR_CANDIDATE_KEY] = unknown_candidate(suggested_name or "ラベルから追加した食品")
+            st.session_state[LABEL_OCR_METRICS_KEY] = {"status": "failed"}
+            st.warning(f"{exc} 手入力で続けてください。")
+        except Exception:
+            st.session_state[LABEL_OCR_CANDIDATE_KEY] = unknown_candidate(suggested_name or "ラベルから追加した食品")
+            st.session_state[LABEL_OCR_METRICS_KEY] = {"status": "failed"}
+            st.warning("文字を読み取れませんでした。手入力で続けてください。")
+        else:
+            st.session_state[LABEL_OCR_CANDIDATE_KEY] = result["candidate"]
+            st.session_state[LABEL_OCR_METRICS_KEY] = {
+                "status": "completed",
+                "input_method": "pasted_text",
+                **result["metrics"],
+            }
+        st.session_state.pop(LABEL_OCR_DEBUG_SESSION_KEY, None)
+        st.session_state.pop(LABEL_OCR_SHOW_RAW_KEY, None)
+    if action_manual.button("手入力で続ける", key="label-text-manual", width="stretch"):
+        st.session_state[LABEL_OCR_CANDIDATE_KEY] = unknown_candidate(suggested_name or "ラベルから追加した食品")
+        st.session_state[LABEL_OCR_METRICS_KEY] = {"status": "manual"}
+        st.session_state.pop(LABEL_OCR_DEBUG_SESSION_KEY, None)
+        st.session_state.pop(LABEL_OCR_SHOW_RAW_KEY, None)
+
+
+def _render_label_candidate(
+    items: list[dict[str, Any]],
+    repository: FoodMasterRepository,
+    user_id: str,
+    current_hash: str | None,
+    *,
+    paste_mode: bool = False,
+    on_food_knowledge_changed: Callable[[], None] | None,
+) -> None:
+    candidate = deepcopy(st.session_state.get(LABEL_OCR_CANDIDATE_KEY))
+    if isinstance(candidate, dict):
+        metadata = candidate.get("capture_metadata")
+        candidate_hash = metadata.get("image_sha256") if isinstance(metadata, dict) else None
+        provider = metadata.get("provider") if isinstance(metadata, dict) else None
+        # Keep pasted-text and image candidates in their own input modes so one
+        # source's values can never be confirmed against the other source.
+        if paste_mode and candidate_hash:
+            candidate = None
+        elif not paste_mode and provider == PASTED_TEXT_PROVIDER:
+            candidate = None
+        elif candidate_hash and candidate_hash != current_hash:
+            candidate = None
+            st.session_state.pop(LABEL_OCR_DEBUG_SESSION_KEY, None)
+            st.session_state.pop(LABEL_OCR_SHOW_RAW_KEY, None)
+    if not isinstance(candidate, dict):
+        return
+
+    metrics = deepcopy(st.session_state.get(LABEL_OCR_METRICS_KEY) or {})
+    if metrics.get("status") == "completed" and metrics.get("input_method") == "pasted_text":
+        detected = int(metrics.get("candidate_fields") or 0)
+        if detected == 0:
+            st.warning("栄養値を読み取れなかったので、手入力で続けてください。")
+        elif detected < 4:
+            st.warning(f"読み取り結果は主要栄養項目 {detected}/4です。不足項目を確認・修正してください。")
+        else:
+            st.success("読み取り完了: 主要栄養項目 4/4。値と基準（何あたりか）を確認してください。")
+    elif metrics.get("status") == "completed":
+        detected = int(metrics.get("candidate_fields") or 0)
+        cache_label = "cache hit" if metrics.get("cache_hit") else "OCR実行"
+        if detected == 0:
+            st.warning("栄養値を読み取れなかったので、手入力で続けてください。")
+        elif detected < 4:
+            st.warning(f"OCR結果は主要栄養項目 {detected}/4です。不足項目を確認・修正してください。")
+        else:
+            st.success(f"OCR完了: 主要栄養項目 4/4・{cache_label}")
+        st.caption(
+            f"前処理 {float(metrics.get('preprocessing_ms') or 0):,.0f}ms / "
+            f"OCR {float(metrics.get('ocr_ms') or 0):,.0f}ms / "
+            f"候補生成 {float(metrics.get('candidate_ms') or 0):,.1f}ms"
         )
-        if st.button("確認して食品へ追加", type="primary", key=f"label-add-{candidate['candidate_id']}"):
-            try:
-                prepared = _confirmed_editor_item(
-                    candidate,
-                    editor_values,
-                    repository,
-                    user_id,
-                    on_food_knowledge_changed=on_food_knowledge_changed,
-                )
-            except ValueError as exc:
-                st.error(str(exc))
-            except FoodMasterRepositoryError as exc:
-                LOGGER.warning("Food Master confirmation failed: %s", type(exc).__name__)
-                st.error("Food Masterへの保存に失敗しました。接続状態を確認して、もう一度お試しください。")
-            else:
-                items.append(prepared)
-                st.session_state[CAPTURE_STATE_KEY] = items
-                st.session_state.pop(LABEL_OCR_CANDIDATE_KEY, None)
-                st.session_state.pop(LABEL_OCR_METRICS_KEY, None)
-                st.session_state.pop(LABEL_OCR_DEBUG_SESSION_KEY, None)
-                st.session_state.pop(LABEL_OCR_SHOW_RAW_KEY, None)
-                st.rerun()
+        _render_ocr_image_diagnostics(metrics)
+        _render_ocr_pipeline_debug(
+            metrics,
+            deepcopy(st.session_state.get(LABEL_OCR_DEBUG_SESSION_KEY) or {}),
+            current_hash,
+        )
+    st.markdown(_source_badge(candidate), unsafe_allow_html=True)
+    editor_values = render_food_candidate_editor(
+        candidate,
+        key_prefix=f"label-{candidate['candidate_id']}",
+        include_remember=True,
+    )
+    if st.button("確認して食品へ追加", type="primary", key=f"label-add-{candidate['candidate_id']}"):
+        try:
+            prepared = _confirmed_editor_item(
+                candidate,
+                editor_values,
+                repository,
+                user_id,
+                on_food_knowledge_changed=on_food_knowledge_changed,
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+        except FoodMasterRepositoryError as exc:
+            LOGGER.warning("Food Master confirmation failed: %s", type(exc).__name__)
+            st.error("Food Masterへの保存に失敗しました。接続状態を確認して、もう一度お試しください。")
+        else:
+            items.append(prepared)
+            st.session_state[CAPTURE_STATE_KEY] = items
+            st.session_state.pop(LABEL_OCR_CANDIDATE_KEY, None)
+            st.session_state.pop(LABEL_OCR_METRICS_KEY, None)
+            st.session_state.pop(LABEL_OCR_DEBUG_SESSION_KEY, None)
+            st.session_state.pop(LABEL_OCR_SHOW_RAW_KEY, None)
+            st.rerun()
 
 
 def render_smart_food_capture(

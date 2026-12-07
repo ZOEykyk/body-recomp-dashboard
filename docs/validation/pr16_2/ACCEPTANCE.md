@@ -40,6 +40,21 @@ Synthetic photographed-label benchmark (real Tesseract 5.5.2, 4 labels x 4 Japan
 
 Synthetic results do not replace the real-product Cloud Acceptance below.
 
+## Real iPhone Photo Follow-up (2026-12-07)
+
+Three real iPhone 12MP HEIC photos (chocolate box with rotated panel, protein drink
+with white-on-black print, tea bottle with gold-on-brown print).
+
+| Path | Box | Drink | Bottle |
+| --- | --- | --- | --- |
+| Tesseract image path (provider 1.3) | 0/4 | 1/4 | 0/4 |
+| Tesseract on hand crops, best of scale/inversion/binarization/PSM | 2/4 | 2/4 | 3/4 |
+| Live Text transcript (VisionKit) + parser 1.4 | 4/4 + basis | 4/4 + basis | 4/4 + basis |
+
+Decision (user-approved): Live Text paste becomes the default path; images stay on
+the device. The photos were evaluated locally only and are not committed; the
+trimmed transcripts are fixtures in `tests/test_live_text_paste.py`.
+
 ## Cloud Acceptance
 
 Status: **PARTIAL - NOT MERGE-READY**

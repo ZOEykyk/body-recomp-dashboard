@@ -79,6 +79,28 @@ The diagnostic JSON contains no image, hash, OCR text, food name, or nutrition v
 
 Provider selection remains unchanged while real-label evidence is collected. Predominantly `A` failures on clear high-resolution labels indicate an OCR-engine evaluation is warranted. Predominantly `B` failures should be addressed in Parser normalization/patterns. `C` failures should be resolved in basis/ambiguity and Editor handoff rules before changing OCR providers.
 
+## Live Text Paste Path (default, parser 1.4)
+
+Real iPhone photos of Japanese labels (glare, gold or white-on-dark print, curved
+bottles, hands and keyboards in frame) stayed at 0-1/4 core fields with Tesseract,
+and hand-cropped, exhaustively tuned crops peaked at 2-3/4. The same photos run
+through Apple's on-device recognizer reached 4/4. The default input is therefore
+"iPhoneでコピーした文字を貼り付け": the user opens the photo, taps Live Text,
+copies all text and pastes it.
+
+- Recognition happens on the device; no image is uploaded on this path.
+- `PastedLabelTextProvider` (`provider = "device_live_text"`, channel `label_ocr`)
+  parses the text in memory. The pasted text follows the raw OCR text rule: it is
+  kept in the Streamlit session only and never saved. Max 8,000 characters.
+- Parser 1.4 handles the Live Text layouts: a note between row name and value
+  (`脂質（推定値）20.5g`), range values (`0〜1g` → upper bound, `range_value_upper_bound`),
+  truncated `kca` beside an energy label, claim thresholds (`脂質0.5g未満` is ignored),
+  counter bases with a size note (`1本(240ml)あたり` → `per_package`), and column order
+  (all row names, then all values). Column pairing needs three or more known row names,
+  stops at the first unknown row, requires a unit matching each row and adds
+  `column_layout_paired`; every paired value is review-required.
+- The Tesseract image paths remain as fallbacks.
+
 ## Failure Behavior
 
 Corrupt images, missing Tesseract/language data, execution failure, timeout, unreadable labels, and missing nutrition fields remain page-local errors. The UI creates or retains an unconfirmed manual candidate so the user can continue in the shared Editor.

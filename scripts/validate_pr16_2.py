@@ -41,16 +41,38 @@ def main() -> None:
     app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
     startup_ms = (time.perf_counter() - started) * 1000
     check(not app.exception, "Streamlit app renders without OCR initialization errors")
+    input_method = next(item for item in app.radio if item.key == "label-ocr-input-method")
+    check(input_method.value == "iPhoneでコピーした文字を貼り付け（推奨・高精度）", "Live Text paste path is the default")
+    check(
+        any(item.key == "label-ocr-pasted-text" for item in app.text_area),
+        "Live Text paste area renders first",
+    )
+    check(
+        any("テキスト認識表示" in str(item.value) for item in app.info),
+        "Live Text copy guidance renders",
+    )
+    pasted = next(item for item in app.text_area if item.key == "label-ocr-pasted-text")
+    app = pasted.set_value(
+        "栄養成分表示\n（製品100ml当たり）\nエネルギー\n43kcal\nたんぱく質\n0.8g\n脂質\n0~1g\n炭水化物\n8.9g"
+    ).run()
+    app = next(item for item in app.button if item.key == "label-text-parse").click().run()
+    check(not app.exception, "pasted label text parses without exceptions")
+    check(
+        any("主要栄養項目 4/4" in str(item.value) for item in app.success),
+        "pasted Live Text yields all core fields",
+    )
+    input_method = next(item for item in app.radio if item.key == "label-ocr-input-method")
+    app = input_method.set_value("高画質で撮影・写真から選択").run()
+    check(not app.exception, "switching to high-quality upload renders without exceptions")
     check(
         any(item.proto.label == "高画質の栄養ラベル画像" for item in app.get("file_uploader")),
-        "high-quality native/upload path renders first",
+        "high-quality native/upload path remains available",
     )
     check(
         any("カメラ撮影または写真" in str(item.value) for item in app.info),
         "native camera and photo guidance renders",
     )
     input_method = next(item for item in app.radio if item.key == "label-ocr-input-method")
-    check(input_method.value == "高画質で撮影・写真から選択（推奨）", "high-quality path is the default")
     app = input_method.set_value("クイック撮影（1080p）").run()
     check(not app.exception, "switching to quick camera renders without exceptions")
     check(
