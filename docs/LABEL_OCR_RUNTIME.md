@@ -114,3 +114,12 @@ Python dependencies are declared in `requirements.txt`, with Streamlit pinned to
 ## Barcode Extension
 
 Future barcode and product lookup providers continue to implement `CaptureProvider` and emit generic `identifiers` such as `{"type": "ean13", "value": "..."}`. PR16.2 adds no OCR field to the FoodCandidate top level and no barcode schema or migration.
+
+## Lost Decimal Point Restoration (parser 1.5)
+
+Real quick-camera photos showed Tesseract dropping the decimal point (`たんぱく質 15.0g` → `150g`,
+`炭水化物 36.7g` → `367g`). After the per-100 range check, each macro is compared with the label's kcal
+(`g × 4/9/4 ≤ kcal × 1.2 + 10`). An impossible macro whose raw value was an integer and whose tenth fits
+is restored to that tenth with `ocr_decimal_point_restored`; anything else impossible is dropped with
+`implausible_value_for_energy` so the user enters it. Without kcal, only integer protein/fat ≥ 100g are
+rescaled; carbs are left as read. Both warnings require confirmation in the editor.
