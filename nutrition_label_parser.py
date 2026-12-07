@@ -6,7 +6,7 @@ from typing import Any
 import unicodedata
 
 
-NUTRITION_LABEL_PARSER_VERSION = "1.4"
+NUTRITION_LABEL_PARSER_VERSION = "1.5"
 NUMBER_TOKEN = r"[-+]?[0-9OoIl|.,]+"
 # Tesseract reads a trailing `g` as `9` or `8`. Values below 0.1 (`0.05`) are kept:
 # they are plausible two-decimal label values, not one-decimal values plus a unit.
@@ -115,6 +115,69 @@ def _parse_number(raw_value: str, field: str) -> tuple[float | None, list[dict[s
         return None, warnings
     return number, warnings
 
+
+MACRO_KCAL_PER_GRAM = {"protein_g": 4.0, "fat_g": 9.0, "carbs_g": 4.0}
+
+
+def _macro_fits_energy(field: str, grams: float, kcal: float) -> bool:
+    # Generous tolerance: rounding on labels, alcohol/fiber, and per-field rounding.
+    return grams * MACRO_KCAL_PER_GRAM[field] <= kcal * 1.2 + 10
+
+
+def _restore_lost_decimals(
+    nutrition: dict[str, Any],
+    field_evidence: dict[str, list[dict[str, Any]]],
+    warnings: list[dict[str, Any]],
+) -> None:
+    """Undo OCR that dropped a decimal point (`15.0g` -> `150g`, `36.7g` -> `367g`).
+
+    A macro whose energy alone exceeds the label's kcal cannot be right. When the raw
+    value was an integer and a tenth of it fits, restore that and require confirmation;
+    otherwise drop the value so the user enters it. Without kcal, only integer
+    protein/fat >= 100g (essentially never printed per serving) are rescaled.
+    """
+    kcal = nutrition.get("calories_kcal")
+    for field in ("protein_g", "fat_g", "carbs_g"):
+        value = nutrition.get(field)
+        if value is None:
+            continue
+        selected = [
+            entry
+            for entry in field_evidence.get(field, [])
+            if entry.get("value") == value and entry.get("status") != "rejected"
+        ]
+        raw_values = [unicodedata.normalize("NFKC", str(entry.get("raw_value") or "")) for entry in selected]
+        integer_raw = bool(raw_values) and all(re.fullmatch(r"\d{2,4}", raw) for raw in raw_values)
+        if kcal is not None:
+            if _macro_fits_energy(field, value, kcal):
+                continue
+            restored = value / 10
+            if not integer_raw or not _macro_fits_energy(field, restored, kcal):
+                nutrition[field] = None
+                for entry in selected:
+                    entry["status"] = "rejected"
+                warnings.append(
+                    _warning(
+                        "implausible_value_for_energy",
+                        f"{field} {value:g}g is inconsistent with {kcal:g} kcal and was not used.",
+                        field,
+                    )
+                )
+                continue
+        elif integer_raw and field != "carbs_g" and value >= 100:
+            restored = value / 10
+        else:
+            continue
+        nutrition[field] = restored
+        for entry in selected:
+            entry["value"] = restored
+        warnings.append(
+            _warning(
+                "ocr_decimal_point_restored",
+                f"{field} {value:g}g looked like a lost decimal point and was read as {restored:g}g; confirm it.",
+                field,
+            )
+        )
 
 THRESHOLD_SUFFIX = re.compile(r"[ \t\u3000]*(?:未満|以下|以上)")
 
@@ -492,6 +555,9 @@ def parse_nutrition_label_text(text: str) -> dict[str, Any]:
                 warnings.append(_warning("invalid_per_100_value", f"{field} exceeds 100 for a per-100 basis.", field))
                 for candidate in field_evidence.get(field, []):
                     candidate["status"] = "rejected"
+
+    # After the per-100 range check, which already rejects >100g on that basis.
+    _restore_lost_decimals(nutrition, field_evidence, warnings)
 
     for field in ("calories_kcal", "protein_g", "fat_g", "carbs_g"):
         if nutrition[field] is None:

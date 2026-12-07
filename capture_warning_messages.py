@@ -47,6 +47,8 @@ WARNING_MESSAGES_JA: dict[str, str] = {
     "carbs_preferred_over_sugar": "炭水化物と糖質の両方があったため、炭水化物の値を使いました。",
     "ocr_spacing_normalized": "文字の間のすき間を補正して読み取りました。値を確認してください。",
     "ocr_protein_label_normalized": "「たんぱく質」の読み取り誤りを補正しました。たんぱく質の値を確認してください。",
+    "ocr_decimal_point_restored": "{field}の小数点が消えていたとみて、10分の1の値にしました（例：150g→15.0g）。値を確認してください。",
+    "implausible_value_for_energy": "{field}の値がカロリーと合わないため採用していません。入力してください。",
     "nutrition_not_detected": "栄養値を読み取れませんでした。手入力で続けてください。",
 }
 
