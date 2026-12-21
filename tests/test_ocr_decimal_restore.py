@@ -50,5 +50,28 @@ class OcrDecimalRestoreTest(unittest.TestCase):
         self.assertNotIn("ocr_decimal_point_restored", codes)
 
 
+    def test_live_text_rice_ball_split_decimals(self):
+        # Trimmed real Live Text transcript of a rice-ball label (`2。1g`, `36⏎• 7 g`).
+        text = (
+            "栄養成分表示（1包装当り）熱量185kca\n【\n"
+            "蛋白質5.5g脂質2。1g炭水化物36\n• 7 g\n（糖質35\n・2g食物繊維1.5g）食塩相当量"
+        )
+        n, codes = parse(text)
+        self.assertEqual(
+            (n["calories_kcal"], n["protein_g"], n["fat_g"], n["carbs_g"], n["basis"]),
+            (185.0, 5.5, 2.1, 36.7, "per_package"),
+        )
+        self.assertIn("ocr_split_decimal_joined", codes)
+
+    def test_dot_marks_without_unit_are_not_joined(self):
+        parsed = parse_nutrition_label_text("製造 26。12。7 午後11時\nたんぱく質 3・4個")
+        self.assertNotIn("ocr_split_decimal_joined", [w["code"] for w in parsed["warnings"]])
+
+    def test_wrapped_integer_followed_by_bullet_text_is_not_joined(self):
+        parsed = parse_nutrition_label_text("炭水化物 36g\n・2種類の糖を使用")
+        self.assertEqual(parsed["nutrition"]["carbs_g"], 36.0)
+        self.assertNotIn("ocr_split_decimal_joined", [w["code"] for w in parsed["warnings"]])
+
+
 if __name__ == "__main__":
     unittest.main()

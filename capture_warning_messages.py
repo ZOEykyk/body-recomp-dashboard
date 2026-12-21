@@ -49,6 +49,7 @@ WARNING_MESSAGES_JA: dict[str, str] = {
     "ocr_protein_label_normalized": "「たんぱく質」の読み取り誤りを補正しました。たんぱく質の値を確認してください。",
     "ocr_decimal_point_restored": "{field}の小数点が消えていたとみて、10分の1の値にしました（例：150g→15.0g）。値を確認してください。",
     "implausible_value_for_energy": "{field}の値がカロリーと合わないため採用していません。入力してください。",
+    "ocr_split_decimal_joined": "小数点が「。」などに見えていた、または改行で分かれていた数値をつなげました。値を確認してください。",
     "nutrition_not_detected": "栄養値を読み取れませんでした。手入力で続けてください。",
 }
 
