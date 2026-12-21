@@ -91,7 +91,7 @@ def _core(text: str) -> tuple[dict, set[str]]:
 
 class LiveTextTranscriptTests(unittest.TestCase):
     def test_parser_version(self) -> None:
-        self.assertEqual(NUTRITION_LABEL_PARSER_VERSION, "1.4")
+        self.assertEqual(NUTRITION_LABEL_PARSER_VERSION, "1.5")
 
     def test_row_layout_with_note_between_label_and_value(self) -> None:
         core, _ = _core(CHOCOLATE_BOX)
