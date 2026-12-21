@@ -6,7 +6,7 @@ from typing import Any
 import unicodedata
 
 
-NUTRITION_LABEL_PARSER_VERSION = "1.5"
+NUTRITION_LABEL_PARSER_VERSION = "1.6"
 NUMBER_TOKEN = r"[-+]?[0-9OoIl|.,]+"
 # Tesseract reads a trailing `g` as `9` or `8`. Values below 0.1 (`0.05`) are kept:
 # they are plausible two-decimal label values, not one-decimal values plus a unit.
@@ -349,10 +349,32 @@ def _select_unique_field(
     return None, []
 
 
+# Live Text on real labels prints the decimal point as `。`/`・`/`•` (`脂質2。1g`) or wraps a
+# value across lines (`炭水化物36\n• 7 g`), which would otherwise read as 2 / 36.
+_DECIMAL_UNIT = r"(?=[ \t]*(?:mg|g|kcal|kJ)(?![A-Za-z]))"
+INLINE_DOT_DECIMAL = re.compile(r"(?<=\d)[ \t]*[。・･•][ \t]*(?=\d{1,2}" + _DECIMAL_UNIT[3:])
+WRAPPED_DECIMAL = re.compile(r"(\d{1,4})[ \t]*\n[ \t]*[。・･•.][ \t]*(\d{1,2})" + _DECIMAL_UNIT)
+
+
+def _repair_split_decimals(text: str) -> tuple[str, list[dict[str, Any]]]:
+    repaired = WRAPPED_DECIMAL.sub(r"\1.\2", text)
+    repaired = INLINE_DOT_DECIMAL.sub(".", repaired)
+    if repaired == text:
+        return text, []
+    return repaired, [
+        _warning(
+            "ocr_split_decimal_joined",
+            "A decimal point printed as a dot-like mark or split across lines was joined; confirm the values.",
+        )
+    ]
+
+
 def parse_nutrition_label_text(text: str) -> dict[str, Any]:
     """Parse OCR-like label text without mutating input or asserting source trust."""
     normalized = unicodedata.normalize("NFKC", str(text or ""))
     warnings: list[dict[str, Any]] = []
+    normalized, split_decimal_warnings = _repair_split_decimals(normalized)
+    warnings.extend(split_decimal_warnings)
     paired_rows, pairing_warnings = _pair_column_layout(normalized)
     if paired_rows:
         normalized = normalized + "\n" + "\n".join(paired_rows)
